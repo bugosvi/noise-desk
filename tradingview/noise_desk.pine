@@ -1,0 +1,292 @@
+//@version=6
+// =====================================================================================
+//  NOISE DESK  —  Opening Range × Noise Area  (Green Giraff3 "How Many Times Can Claude Double $10")
+// -------------------------------------------------------------------------------------
+//  Paper 1: Zarattini & Aziz (2023), "Can Day Trading Really Be Profitable?"
+//           -> first 5-min candle sets direction, stop at the other end, target 10R
+//  Paper 2: Barbon, Aziz & Zarattini (2024), "Beat the Market" (SFI N°24-97)
+//           -> noise area from the 14-day average move by time of day,
+//              checks only on the half hour, exit when price falls back
+//              behind max(band edge, VWAP)
+//  Our rules: skip trades where fees eat >10% of 1R, flag (or skip) big-news days,
+//             move stop to breakeven once the trade is +3R, up to N trades per day,
+//             momentum override: a close outside the band at a check is traded even
+//             when the first candle points the other way (paper 2 on its own).
+//
+//  USE ON: MES1! (or ES1!) 5-minute chart. All times are New York time.
+//  This script does not place real or paper orders. It calculates the signal,
+//  draws it, keeps the record in the Strategy Tester, and fires alerts that
+//  Claude reads. Orders go into TradingView Paper Trading after approval.
+// =====================================================================================
+strategy("Noise Desk — ORB × Noise Area", shorttitle = "NoiseDesk", overlay = true,
+     initial_capital = 10000, default_qty_type = strategy.fixed, default_qty_value = 1,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 0.62,
+     slippage = 1, margin_long = 0, margin_short = 0, process_orders_on_close = true, max_lines_count = 500, max_labels_count = 500)
+
+// ---------- inputs ----------
+grpS = "Strategy (from the papers)"
+vm        = input.float(1.0,  "Noise band multiplier (paper base 1.0; 1.5 tested best)", minval = 0.5, step = 0.1, group = grpS)
+lookback  = input.int(14,     "Noise lookback (days)", minval = 5, maxval = 30, group = grpS)
+targetR   = input.float(10.0, "Profit target (R)", minval = 1, step = 0.5, group = grpS)
+flatTicks = input.int(1,      "First candle counts as flat if |close - open| <= ticks", minval = 0, group = grpS)
+
+grpO = "Our rules"
+beR          = input.float(3.0,  "Move stop to breakeven at (R)", minval = 0.5, step = 0.5, group = grpO)
+costPts      = input.float(0.75, "Round-trip fees + slippage (points)", minval = 0, step = 0.05, group = grpO)
+maxCostShare = input.float(0.10, "Skip if fees exceed this share of 1R", minval = 0.01, step = 0.01, group = grpO)
+newsDates    = input.string("",  "News days (YYYY-MM-DD, comma separated)", group = grpO)
+skipNews     = input.bool(false, "Skip news days (off = news days are only flagged)", group = grpO)
+maxTrades    = input.int(5,       "Max trades per day", minval = 1, maxval = 12, group = grpO)
+useOverride  = input.bool(true,  "Momentum override: trade a band breakout even against the first candle", group = grpO)
+overCost     = input.float(0.20, "Fee limit for override trades (share of 1R)", minval = 0.01, step = 0.01, group = grpO)
+
+grpC = "$10 challenge ledger"
+startBal  = input.float(10.0, "Starting balance ($)", group = grpC)
+riskFrac  = input.float(0.10, "Balance risked per trade (0.10 = a 10R win doubles it)", minval = 0.01, maxval = 1, step = 0.01, group = grpC)
+startDate = input.time(timestamp("2026-11-23T09:30:00-05:00"), "Challenge start (set to your first day)", group = grpC)
+useReal   = input.bool(false, "Ledger = $10 + my real Paper Trading P&L", group = grpC)
+realPnl   = input.float(0.0, "My real Paper Trading P&L since start ($) — update after each close", step = 1, group = grpC)
+
+if timeframe.in_seconds() != 300
+    runtime.error("Noise Desk needs a 5-minute chart.")
+
+// ---------- clock (New York) ----------
+tz      = "America/New_York"
+tod     = hour(time, tz) * 60 + minute(time, tz)       // bar OPEN time, minutes after midnight
+closeT  = tod + 5                                     // bar CLOSE time
+inRTH   = tod >= 570 and tod < 960                    // 09:30 – 15:55 bars
+first   = tod == 570
+k       = inRTH ? int(math.floor((tod - 570) / 5)) : -1   // 0..77 bar slot in the session
+isCheck = inRTH and closeT % 30 == 0 and closeT >= 600 and closeT <= 930   // 10:00 … 15:30
+lastBar = tod == 955                                  // 15:55 – 16:00 bar
+dayStr  = str.format_time(time, "yyyy-MM-dd", tz)
+newsDay = str.length(newsDates) > 0 and str.contains(newsDates, dayStr)
+
+// ---------- noise history: |close / day open - 1| per slot, last N sessions ----------
+var hist  = array.new_float(30 * 78, na)    // 30 sessions x 78 five-minute slots, stored flat
+var today = array.new_float(78, na)
+var int   rowPtr   = 0
+var int   filled   = 0
+var float dayOpen  = na
+var float prevClose = na     // last RTH close (16:00) of the prior session
+var float lastRthClose = na
+
+if first
+    // roll yesterday's moves into history
+    if not na(array.get(today, 0))
+        for c = 0 to 77
+            array.set(hist, rowPtr * 78 + c, array.get(today, c))
+        rowPtr := (rowPtr + 1) % lookback
+        filled := math.min(filled + 1, lookback)
+    for c = 0 to 77
+        array.set(today, c, na)
+    dayOpen   := open
+    prevClose := lastRthClose
+
+if inRTH and not na(dayOpen)
+    array.set(today, k, math.abs(close / dayOpen - 1))
+if lastBar
+    lastRthClose := close
+
+sigmaAt(int slot) =>
+    float s = 0.0
+    int n = 0
+    if slot >= 0
+        for r = 0 to lookback - 1
+            v = array.get(hist, r * 78 + slot)
+            if not na(v)
+                s += v
+                n += 1
+    n > 0 ? s / n : na
+
+warm   = filled >= lookback
+sigma  = inRTH ? sigmaAt(k) : na
+refHi  = na(prevClose) ? dayOpen : math.max(dayOpen, prevClose)
+refLo  = na(prevClose) ? dayOpen : math.min(dayOpen, prevClose)
+upper  = inRTH and not na(sigma) ? refHi * (1 + vm * sigma) : na
+lower  = inRTH and not na(sigma) ? refLo * (1 - vm * sigma) : na
+vwapV  = ta.vwap(hlc3, first)
+
+// ---------- first 5-minute candle ----------
+var int   bias = 0
+var float orHi = na
+var float orLo = na
+if first
+    bias := close - open > flatTicks * syminfo.mintick ? 1 : open - close > flatTicks * syminfo.mintick ? -1 : 0
+    orHi := high
+    orLo := low
+
+// ---------- trade state ----------
+var riskLog = array.new_float()   // 1R in points for every entry, in order
+var int   tradesToday = 0
+var bool  beArmed  = false
+var float entryPx  = na
+var float riskPts  = na
+var float stopLvl  = na
+var float tgtLvl   = na
+var int   dir      = 0
+var string status  = "WAITING FOR 9:35"
+var string lastEvt = ""
+
+if first
+    tradesToday := 0
+    beArmed := false
+    status := "FIRST CANDLE"
+
+num(float x, string fmt) =>
+    na(x) ? "null" : str.tostring(x, fmt)
+
+f_json(string evt, string side) =>
+    '{"event":"' + evt + '","symbol":"' + syminfo.ticker + '","time":"' + str.format_time(time_close, "yyyy-MM-dd HH:mm", tz) +
+     '","bias":"' + (bias == 1 ? "LONG" : bias == -1 ? "SHORT" : "FLAT") + '","side":"' + side +
+     '","price":' + num(close, format.mintick) + ',"upper":' + num(upper, format.mintick) +
+     ',"lower":' + num(lower, format.mintick) + ',"vwap":' + num(vwapV, format.mintick) +
+     ',"sigma_pct":' + num(sigma * 100, "#.###") + ',"or_high":' + num(orHi, format.mintick) +
+     ',"or_low":' + num(orLo, format.mintick) + ',"entry":' + num(entryPx, format.mintick) +
+     ',"stop":' + num(stopLvl, format.mintick) + ',"target":' + num(tgtLvl, format.mintick) +
+     ',"risk_pts":' + num(riskPts, "#.##") + ',"fee_share":' + num(costPts / riskPts, "#.###") +
+     ',"news_day":' + (newsDay ? "true" : "false") + ',"warm":' + (warm ? "true" : "false") +
+     ',"warmup_days":' + str.tostring(filled) + ',"status":"' + status + '"}'
+
+flat = strategy.position_size == 0
+
+// ---------- half-hour checks: entries ----------
+if isCheck and flat and tradesToday < maxTrades
+    if not warm
+        status := "WARMING UP " + str.tostring(filled) + "/" + str.tostring(lookback)
+    else if newsDay and skipNews
+        status := "NEWS DAY - NO TRADE"
+    else if bias == 0 and not useOverride
+        status := "FLAT FIRST CANDLE - NO TRADE"
+    else
+        brokeUp = close > upper
+        brokeDn = close < lower
+        agreeL  = bias == 1 and brokeUp
+        agreeS  = bias == -1 and brokeDn
+        overL   = useOverride and brokeUp and not agreeL
+        overS   = useOverride and brokeDn and not agreeS
+        if agreeL or agreeS or overL or overS
+            d      = agreeL or overL ? 1 : -1
+            isOv   = overL or overS
+            ePx    = close
+            // paper 1 stop = other end of the first candle; override stop = the looser of band edge and VWAP
+            sPx    = isOv ? (d == 1 ? math.min(upper, vwapV) : math.max(lower, vwapV)) : (d == 1 ? orLo : orHi)
+            rPts   = math.abs(ePx - sPx)
+            feeCap = isOv ? overCost : maxCostShare
+            if rPts <= 0 or (d == 1 and sPx >= ePx) or (d == -1 and sPx <= ePx)
+                status := "STOP ON WRONG SIDE - NO TRADE"
+            else if costPts / rPts > feeCap
+                status := "FEES " + str.tostring(costPts / rPts * 100, "#") + "% OF 1R - SKIP"
+            else
+                dir := d
+                entryPx := ePx
+                riskPts := rPts
+                stopLvl := sPx
+                tgtLvl  := ePx + d * targetR * rPts
+                beArmed := false
+                tradesToday += 1
+                status := (isOv ? "MOMENTUM " : "") + (d == 1 ? "LONG SIGNAL" : "SHORT SIGNAL")
+                array.push(riskLog, rPts)
+                if d == 1
+                    strategy.entry("L", strategy.long, comment = isOv ? "MOMENTUM LONG" : "LONG")
+                    strategy.exit("Lx", "L", stop = stopLvl, limit = tgtLvl, comment_loss = "STOP", comment_profit = "TARGET 10R")
+                else
+                    strategy.entry("S", strategy.short, comment = isOv ? "MOMENTUM SHORT" : "SHORT")
+                    strategy.exit("Sx", "S", stop = stopLvl, limit = tgtLvl, comment_loss = "STOP", comment_profit = "TARGET 10R")
+                lastEvt := f_json("SIGNAL", d == 1 ? "LONG" : "SHORT")
+                alert(lastEvt, alert.freq_once_per_bar_close)
+        else if brokeUp or brokeDn
+            status := "PAPERS DISAGREE - NO TRADE"
+        else
+            status := "INSIDE NOISE - WAIT"
+    if flat and not str.contains(status, "SIGNAL")
+        lastEvt := f_json("CHECK", "NONE")
+        alert(lastEvt, alert.freq_once_per_bar_close)
+
+// ---------- managing an open trade ----------
+inPos = strategy.position_size != 0
+if inPos and not na(entryPx)
+    // breakeven at +3R
+    if not beArmed and ((dir == 1 and high >= entryPx + beR * riskPts) or (dir == -1 and low <= entryPx - beR * riskPts))
+        beArmed := true
+        stopLvl := entryPx
+        status := "BREAKEVEN ARMED"
+        alert(f_json("BREAKEVEN", dir == 1 ? "LONG" : "SHORT"), alert.freq_once_per_bar_close)
+    // paper 2 exit: back behind max(band, VWAP) at a half-hour check
+    trail = dir == 1 ? math.max(upper, vwapV) : math.min(lower, vwapV)
+    if isCheck and not na(trail) and ((dir == 1 and close < trail) or (dir == -1 and close > trail)) and bar_index > strategy.opentrades.entry_bar_index(0)
+        strategy.close_all(comment = "NOISE EXIT")
+        status := "NOISE EXIT"
+        alert(f_json("EXIT_NOISE", dir == 1 ? "LONG" : "SHORT"), alert.freq_once_per_bar_close)
+    else if lastBar
+        strategy.close_all(comment = "BELL")
+        status := "CLOSED AT BELL"
+        alert(f_json("EXIT_BELL", dir == 1 ? "LONG" : "SHORT"), alert.freq_once_per_bar_close)
+
+// keep the resting stop / target updated
+if strategy.position_size > 0
+    strategy.exit("Lx", "L", stop = stopLvl, limit = tgtLvl, comment_loss = "STOP", comment_profit = "TARGET 10R")
+if strategy.position_size < 0
+    strategy.exit("Sx", "S", stop = stopLvl, limit = tgtLvl, comment_loss = "STOP", comment_profit = "TARGET 10R")
+
+// ---------- $10 challenge ledger (R-based, net of fees) ----------
+var float bal     = startBal
+var int   counted = 0
+var int   doubles = 0
+var bool  bust    = false
+var float peakBal = startBal
+if strategy.closedtrades > counted
+    for i = counted to strategy.closedtrades - 1
+        if strategy.closedtrades.entry_time(i) >= startDate and not bust and i < array.size(riskLog)
+            sz   = strategy.closedtrades.size(i)
+            pts  = (strategy.closedtrades.exit_price(i) - strategy.closedtrades.entry_price(i)) * math.sign(sz)
+            rNet = (pts - costPts) / array.get(riskLog, i)
+            bal  := bal * (1 + riskFrac * rNet)
+            if rNet < 0 and pts < 0
+                bust := true
+            while bal >= startBal * math.pow(2, doubles + 1)
+                doubles += 1
+    counted := strategy.closedtrades
+
+// Dollar ledger from your real Paper Trading fills (overrides the simulated R ledger when switched on)
+if useReal
+    bal     := startBal + realPnl
+    bust    := bal <= 0
+    doubles := bal >= startBal ? int(math.floor(math.log(bal / startBal) / math.log(2))) : 0
+
+// ---------- drawing ----------
+plot(upper, "Noise upper", color = color.new(#5eead4, 0), style = plot.style_linebr)
+plot(lower, "Noise lower", color = color.new(#f472b6, 0), style = plot.style_linebr)
+plot(inRTH ? vwapV : na, "VWAP", color = color.new(#e5e7eb, 30), style = plot.style_linebr)
+plot(inRTH ? orHi : na, "First candle high", color = color.new(#94a3b8, 60), style = plot.style_linebr)
+plot(inRTH ? orLo : na, "First candle low", color = color.new(#94a3b8, 60), style = plot.style_linebr)
+plot(inPos ? stopLvl : na, "Stop", color = color.new(#ef4444, 0), style = plot.style_linebr, linewidth = 2)
+plot(inPos ? tgtLvl : na, "Target", color = color.new(#22c55e, 0), style = plot.style_linebr, linewidth = 2)
+bgcolor(isCheck ? color.new(#5eead4, 92) : na, title = "Half-hour check")
+
+// ---------- status panel (what Claude reads) ----------
+var table t = table.new(position.top_right, 2, 16, bgcolor = #0b0f14, frame_color = #1f2a33, frame_width = 1, border_color = #141c24, border_width = 1)
+cell(int row, string a, string b, color c) =>
+    table.cell(t, 0, row, a, text_color = #6b7a88, text_size = size.small, text_halign = text.align_left, text_font_family = font.family_monospace)
+    table.cell(t, 1, row, b, text_color = c, text_size = size.small, text_halign = text.align_left, text_font_family = font.family_monospace)
+
+if barstate.islast or barstate.islastconfirmedhistory
+    pos = close > nz(upper, close + 1) ? "ABOVE NOISE" : close < nz(lower, close - 1) ? "BELOW NOISE" : "INSIDE NOISE"
+    nextMin = (int(math.floor(closeT / 30)) + 1) * 30
+    nextChk = not inRTH ? "10:00 tomorrow" : closeT < 600 ? "10:00" : closeT >= 930 ? "done for today" : str.tostring(int(math.floor(nextMin / 60))) + ":" + (nextMin % 60 == 0 ? "00" : "30")
+    cell(0,  "NOISE DESK", syminfo.ticker + "  5m", #5eead4)
+    cell(1,  "time (NY)", str.format_time(time_close, "yyyy-MM-dd HH:mm", tz), #e5e7eb)
+    cell(2,  "first candle", bias == 1 ? "GREEN  bias LONG" : bias == -1 ? "RED  bias SHORT" : "FLAT  no bias", bias == 1 ? #22c55e : bias == -1 ? #ef4444 : #9ca3af)
+    cell(3,  "candle hi / lo", str.tostring(orHi, format.mintick) + " / " + str.tostring(orLo, format.mintick), #e5e7eb)
+    cell(4,  "noise sigma", str.tostring(nz(sigma) * 100, "#.###") + "%  x" + str.tostring(vm), #e5e7eb)
+    cell(5,  "band upper", str.tostring(upper, format.mintick), #5eead4)
+    cell(6,  "band lower", str.tostring(lower, format.mintick), #f472b6)
+    cell(7,  "vwap", str.tostring(vwapV, format.mintick), #e5e7eb)
+    cell(8,  "price", str.tostring(close, format.mintick) + "  " + pos, #e5e7eb)
+    cell(9,  "next check", nextChk, #e5e7eb)
+    cell(10, "news day", newsDay ? (skipNews ? "YES - stand down" : "YES - trade with care") : "no", newsDay ? #f59e0b : #e5e7eb)
+    cell(11, "STATUS", status, str.contains(status, "SIGNAL") ? #5eead4 : #f8fafc)
+    cell(12, "ticket", inPos or str.contains(status, "SIGNAL") ? (dir == 1 ? "BUY " : "SELL ") + str.tostring(entryPx, format.mintick) + "  stop " + str.tostring(stopLvl, format.mintick) + "  tgt " + str.tostring(tgtLvl, format.mintick) : "-", #e5e7eb)
+    cell(13, "risk / fees", na(riskPts) ? "-" : str.tostring(riskPts, "#.##") + " pts  fees " + str.tostring(costPts / riskPts * 100, "#") + "% of 1R", #e5e7eb)
+    cell(14, "open R", inPos ? str.tostring((close - entryPx) * dir / riskPts, "#.##") + "R" + (beArmed ? "  BE armed" : "") : "-", #e5e7eb)
+    cell(15, "$10 challenge", "$" + str.tostring(bal, "#.##") + "  doubles " + str.tostring(doubles) + (bust ? "  OVER" : ""), bust ? #ef4444 : #22c55e)

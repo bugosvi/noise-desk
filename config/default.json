@@ -1,0 +1,30 @@
+{
+  "symbol": "MES",
+  "yahoo_symbol": "ES=F",
+  "point_value_usd": 5.0,
+  "cost_pts": 0.75,
+  "max_cost_share": 0.10,
+  "override_cost_share": 0.20,
+  "noise_multiplier": 1.0,
+  "lookback_days": 14,
+  "target_r": 10.0,
+  "breakeven_r": 3.0,
+  "max_trades_per_day": 5,
+  "momentum_override": true,
+  "flat_by": "15:55",
+  "checks_start": "10:00",
+  "checks_end": "15:30",
+  "challenge": {
+    "starting_balance": 10.0,
+    "risk_frac": 0.10,
+    "mode": "challenge"
+  },
+  "account": {
+    "budget_usd": 1000,
+    "max_loss_per_trade_usd": 200,
+    "paper": true,
+    "mode": "account"
+  },
+  "active_mode": "account",
+  "sec_user_agent": "Noam Dahan dnoam2007@gmail.com"
+}

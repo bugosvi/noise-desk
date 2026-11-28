@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Noise Desk — Spider</title>
+<style>
+  :root {
+    --bg: #070a0d;
+    --panel: #0b0f14;
+    --border: #1f2a33;
+    --muted: #6b7a88;
+    --text: #e5e7eb;
+    --pass: #5eead4;
+    --fail: #f472b6;
+    --wait: #f59e0b;
+    --skip: #9ca3af;
+    --gold: #fbbf24;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+  }
+  header {
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+    padding: 12px 16px; border-bottom: 1px solid var(--border);
+    background: var(--panel);
+  }
+  header .status { flex: 1; min-width: 220px; color: var(--pass); }
+  .tag { color: var(--wait); border: 1px solid var(--wait); padding: 2px 6px; font-size: 11px; }
+  .signal {
+    padding: 16px; border-bottom: 1px solid var(--border);
+    display: grid; grid-template-columns: 140px 1fr; gap: 12px; align-items: center;
+  }
+  .signal .word { font-size: 42px; font-weight: 700; letter-spacing: 0.04em; }
+  .signal .word.buy { color: var(--pass); }
+  .signal .word.sell { color: var(--fail); }
+  .signal .word.wait { color: var(--wait); }
+  .signal .word.hold { color: var(--skip); }
+  canvas#spider {
+    width: 100%; height: 520px; display: block; background: #05070a;
+    border-bottom: 1px solid var(--border);
+  }
+  .tabs { display: flex; gap: 8px; padding: 8px 16px; flex-wrap: wrap; border-bottom: 1px solid var(--border); }
+  .tabs span { color: var(--muted); cursor: default; }
+  .tabs span.on { color: var(--pass); }
+  .grid {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 1px;
+    background: var(--border); border-bottom: 1px solid var(--border);
+  }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } canvas#spider { height: 360px; } }
+  .panel { background: var(--panel); padding: 12px 14px; min-height: 140px; }
+  .panel h3 { margin: 0 0 8px; color: var(--muted); font-size: 11px; font-weight: 500; letter-spacing: 0.08em; text-transform: uppercase; }
+  .gate-bar { display: flex; gap: 4px; margin: 4px 0; align-items: center; }
+  .gate-bar i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; background: var(--skip); }
+  .gate-bar i.PASS { background: var(--pass); }
+  .gate-bar i.FAIL { background: var(--fail); }
+  .gate-bar i.WAIT { background: var(--wait); }
+  .console { padding: 14px 16px; display: grid; gap: 8px; }
+  textarea {
+    width: 100%; min-height: 110px; background: #05070a; color: var(--text);
+    border: 1px solid var(--border); padding: 10px; font: inherit;
+  }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  button, select, input {
+    background: #121820; color: var(--text); border: 1px solid var(--border);
+    padding: 8px 12px; font: inherit; cursor: pointer;
+  }
+  button.primary { border-color: var(--pass); color: var(--pass); }
+  pre.out {
+    background: #05070a; border: 1px solid var(--border); padding: 12px;
+    overflow: auto; white-space: pre-wrap; min-height: 120px;
+  }
+  .ladder span { display: inline-block; margin: 2px 4px 2px 0; color: var(--muted); }
+  .ladder span.on { color: var(--pass); outline: 1px solid var(--pass); padding: 1px 4px; }
+  .muted { color: var(--muted); }
+  .ticket button { margin-top: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="status" id="statusbar">noise-desk ▸ MES ▸ example ▸ check — ▸ $10.00 · rung 0</div>
+  <span class="tag" id="exTag">example data</span>
+  <button type="button" id="replay">replay crawl</button>
+  <label class="muted"><input type="checkbox" id="loop" /> loop</label>
+</header>
+
+<div class="signal">
+  <div class="word wait" id="sigWord">WAIT</div>
+  <div>
+    <div id="sigTicket" class="muted">entry — · stop — · target —</div>
+    <div id="sigNews" class="muted">news: —</div>
+    <div id="sigWhy"></div>
+  </div>
+</div>
+
+<div class="tabs" id="tabs"></div>
+<canvas id="spider" width="1200" height="520" aria-label="Spider gate crawl"></canvas>
+
+<div class="grid">
+  <div class="panel"><h3>Crawl log</h3><div id="log" class="muted"></div></div>
+  <div class="panel"><h3>Gates</h3><div id="gates"></div></div>
+  <div class="panel"><h3>Band sketch</h3><canvas id="mini" width="360" height="120"></canvas></div>
+  <div class="panel ticket"><h3>Paper ticket</h3><div id="ticket" class="muted">—</div>
+    <button type="button" id="copyOrder" disabled>approve · copy order</button></div>
+  <div class="panel"><h3>Spec score</h3><div id="score">0/8</div></div>
+  <div class="panel"><h3>$10 ladder</h3><div class="ladder" id="ladder"></div></div>
+</div>
+
+<div class="console">
+  <div class="row">
+    <select id="mode"><option>CHECK</option><option>MANAGE</option><option>NIGHTLY</option></select>
+    <label class="muted">balance <input id="bal" type="number" value="10" step="1" style="width:90px" /></label>
+    <label class="muted">rung <input id="rung" type="number" value="0" step="1" style="width:70px" /></label>
+    <button type="button" id="render" class="primary">Render pasted reply</button>
+    <button type="button" id="loadExample">Load example</button>
+    <button type="button" id="copyPrompt">Copy desk prompt</button>
+  </div>
+  <textarea id="paste" placeholder="Paste Noise Desk terminal readout + JSON (from python -m noise_desk or Claude)…"></textarea>
+  <pre class="out" id="out">Paste a desk reply and hit Render.</pre>
+</div>
+
+<script src="desk-prompt.js"></script>
+<script src="spider.js"></script>
+</body>
+</html>
